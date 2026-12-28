@@ -62,4 +62,4 @@ I do not condone piracy, and I will not help you with that. So, don't ask me abo
 
 Contributions are welcome. Using AI is fine sometimes, but the code must always be reviewed by a human. Code that is entirely vibecoded will be discarded.
 
-
+MIT license.

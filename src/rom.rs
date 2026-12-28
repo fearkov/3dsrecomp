@@ -287,20 +287,20 @@ impl Title {
             return error("the executable partition has no NCCH header");
         }
         let flags = &header[0x188..0x190];
-        // NoCrypto means it's readable as is
-        // w/o it, crypto method (flags[3]) other than 0 means one of the newer keys
-        // 0 is the original key (most games) or a dump decrypted w/ the flags left alone
-        // so that one only counts as encrypted when its ExeFS turns out unreadable, below
+        let program_id = u64_at(&header, 0x118);
+        let exheader = read(&mut file, ncch + NCCH_HEADER_SIZE, 0x400)?;
+        // NoCrypto means it's readable as is, but plenty of dumps got decrypted w/ the flags left alone
+        // the exheader holds the title id again, which encryption turns into garbage, so it tells for the newer keys (flags[3])
+        // 0 is the original key (most games), that one only counts as encrypted when its ExeFS turns out unreadable, below
         let no_crypto = flags[7] & 0x04 != 0;
-        if !no_crypto && flags[3] != 0 {
+        if !no_crypto && flags[3] != 0 && u64_at(&exheader, 0x200) != program_id {
             return error("the dump is encrypted, it has to be decrypted first");
         }
-        let program_id = u64_at(&header, 0x118);
         let exefs = ncch + u32_at(&header, 0x1A0) as u64 * MEDIA_UNIT;
         let romfs_offset = ncch + u32_at(&header, 0x1B0) as u64 * MEDIA_UNIT;
         let has_romfs = u32_at(&header, 0x1B4) != 0 && flags[7] & 0x02 == 0;
 
-        let exheader = ExHeader::read(&read(&mut file, ncch + NCCH_HEADER_SIZE, 0x400)?);
+        let exheader = ExHeader::read(&exheader);
 
         // ten files, a name, offset past the header and size each
         let table = read(&mut file, exefs, EXEFS_HEADER_SIZE as usize)?;
@@ -457,6 +457,7 @@ pub(crate) mod tests {
         out[0x18F] = 0x04;
         put(&mut out, 0x1A0, &3u32.to_le_bytes());
         put(&mut out, 0x200, b"test");
+        put(&mut out, 0x400, &PROGRAM_ID.to_le_bytes());
         let text = [0x0010_0000, code.len().div_ceil(0x1000) as u32, code.len() as u32];
         put(&mut out, 0x210, &text.map(u32::to_le_bytes).concat());
         put(&mut out, 0x600, b".code");
@@ -580,6 +581,17 @@ pub(crate) mod tests {
         bytes[0x18F] = 0;
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(Title::load(&path).unwrap().code().unwrap(), [1, 2, 3, 4]);
+        // one of the newer keys in the flags changes nothing while the exheader still has the title id
+        bytes[0x18B] = 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(Title::load(&path).unwrap().code().unwrap(), [1, 2, 3, 4]);
+        // w/ garbage there it's really encrypted
+        let clear = bytes.clone();
+        put(&mut bytes, 0x400, &[0x3B, 0xED, 0x1D, 0x8B, 0x0C, 0xAD, 0xCD, 0xAE]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(Title::load(&path).err().unwrap().to_string(), "the dump is encrypted, it has to be decrypted first");
+        bytes = clear;
+        bytes[0x18B] = 0;
         // the ExeFS as encryption leaves it, garbage where the names were
         put(&mut bytes, 0x600, &[0x8F, 0x13, 0xA2, 0x07, 0x51, 0xE4, 0x3C, 0x90]);
         std::fs::write(&path, &bytes).unwrap();

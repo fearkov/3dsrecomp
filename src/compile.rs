@@ -14,6 +14,59 @@ const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden"];
 /// gcc collects garbage way less often on a box w/ lots of RAM, then one generated file peaked at 7.8 GB instead of 4.8
 const GCC_FLAGS: &[&str] = &["--param", "ggc-min-expand=20", "--param", "ggc-min-heapsize=65536"];
 
+/// what zig cc links in on its own and the generated code calls now and then, for when its clang and lld get called straight
+/// the stack probe keeps every register, rax holds how much stack the func wants
+const ZIG_HELPERS: &str = r#"#include <stddef.h>
+
+void *memcpy(void *to, const void *from, size_t n) {
+    void *start = to;
+    __asm__ volatile("rep movsb" : "+D"(to), "+S"(from), "+c"(n) : : "memory");
+    return start;
+}
+
+void *memset(void *to, int value, size_t n) {
+    void *start = to;
+    __asm__ volatile("rep stosb" : "+D"(to), "+c"(n) : "a"(value) : "memory");
+    return start;
+}
+
+void *memmove(void *to, const void *from, size_t n) {
+    unsigned char *t = to;
+    const unsigned char *f = from;
+    if (t <= f || t >= f + n) return memcpy(to, from, n);
+    while (n--) t[n] = f[n];
+    return to;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a, *y = b;
+    for (size_t i = 0; i < n; i++)
+        if (x[i] != y[i]) return x[i] - y[i];
+    return 0;
+}
+
+__asm__(
+    ".globl ___chkstk_ms\n"
+    "___chkstk_ms:\n"
+    "    push %rcx\n"
+    "    push %rax\n"
+    "    lea 24(%rsp), %rcx\n"
+    "    cmp $0x1000, %rax\n"
+    "    jb 2f\n"
+    "1:\n"
+    "    sub $0x1000, %rcx\n"
+    "    testb $0, (%rcx)\n"
+    "    sub $0x1000, %rax\n"
+    "    cmp $0x1000, %rax\n"
+    "    ja 1b\n"
+    "2:\n"
+    "    sub %rax, %rcx\n"
+    "    testb $0, (%rcx)\n"
+    "    pop %rax\n"
+    "    pop %rcx\n"
+    "    ret\n");
+"#;
+
 /// roughly how many bytes a compiler peaks at per byte of generated C, gcc 16 w/ a whole file of funcs in memory took ~450 for a 2.9 MB one
 const MEMORY_PER_BYTE: u64 = 600;
 
@@ -28,11 +81,13 @@ pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 pub struct Compiler {
     pub program: PathBuf,
     pub leading: Vec<String>,
+    /// it's zig's clang w/o zig cc around it, so zig's lld has to do the linking
+    straight: bool,
 }
 
 impl Compiler {
     pub fn new(program: impl Into<PathBuf>, leading: &[&str]) -> Compiler {
-        Compiler { program: program.into(), leading: leading.iter().map(|arg| arg.to_string()).collect() }
+        Compiler { program: program.into(), leading: leading.iter().map(|arg| arg.to_string()).collect(), straight: false }
     }
 
     /// whatever CC names, else the first usual one that runs
@@ -52,7 +107,32 @@ impl Compiler {
         }
         let mut words = value.split_whitespace();
         let program = words.next().unwrap_or(value);
-        Compiler { program: program.into(), leading: words.map(str::to_owned).collect() }
+        Compiler::new(program, &words.collect::<Vec<_>>())
+    }
+
+    /// the clang inside zig called straight, w/ the headers zig cc would give it, none when this isn't a windows zig cc
+    fn straight(&self) -> Option<Compiler> {
+        let lib = self.program.parent()?.join("lib");
+        let headers = [lib.join("include"), lib.join("libc").join("include").join("any-windows-any")];
+        if !cfg!(all(windows, target_arch = "x86_64")) || self.leading != ["cc"] || !headers.iter().all(|dir| dir.is_dir()) {
+            return None;
+        }
+        let [own, mingw] = headers.map(|dir| dir.display().to_string());
+        let leading = ["clang", "-target", "x86_64-windows-gnu", "-nostdinc", "-isystem", &own, "-isystem", &mingw];
+        Some(Compiler { straight: true, ..Compiler::new(&self.program, &leading) })
+    }
+
+    /// does it get an object out of a file, running isn't enough bc zig cc locks its cache and wine can't
+    fn compiles(&self) -> bool {
+        static TRIES: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("3dsrecomp-cc-{}-{}", std::process::id(), TRIES.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(name);
+        let (source, object) = (dir.join("probe.c"), dir.join("probe.o"));
+        let made = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&source, "int probe;\n")).is_ok()
+            && self.command().arg("-c").arg(&source).arg("-o").arg(&object).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+            && object.is_file();
+        let _ = std::fs::remove_dir_all(&dir);
+        made
     }
 
     /// does it run, asked for its version
@@ -144,7 +224,8 @@ fn spare_memory() -> Option<u64> {
 pub fn check(given: Option<&Compiler>) -> Result<Compiler, String> {
     let compiler = given.cloned().or_else(Compiler::find);
     if let Some(compiler) = compiler.as_ref().filter(|compiler| compiler.runs()) {
-        return Ok(compiler.clone());
+        let straight = compiler.straight().filter(|straight| !compiler.compiles() && straight.compiles());
+        return Ok(straight.unwrap_or_else(|| compiler.clone()));
     }
     let name = compiler.map(|compiler| compiler.describe()).unwrap_or_else(|| if cfg!(windows) { "gcc" } else { "cc" }.to_owned());
     let suggestion = if cfg!(windows) {
@@ -255,6 +336,9 @@ pub fn objects(
 
 /// links objects into a shared lib, on windows gcc's runtime goes in too so the DLL needs no buddies
 pub fn shared(compiler: &Compiler, objects: &[PathBuf], library: &Path) -> Result<(), String> {
+    if compiler.straight {
+        return linked_by_zig(compiler, objects, library);
+    }
     let mut command = compiler.command();
     if cfg!(windows) && compiler.is_gcc() {
         command.arg("-static-libgcc");
@@ -262,6 +346,21 @@ pub fn shared(compiler: &Compiler, objects: &[PathBuf], library: &Path) -> Resul
     let library = std::path::absolute(library).map_err(|e| format!("linking failed, {e}"))?;
     let objects = from_folder(&mut command, objects);
     finished(command.arg("-shared").arg("-o").arg(library).args(objects).status(), "linking")
+}
+
+/// links w/ the lld inside zig, helpers included, a DLL that asks nothing of any other
+fn linked_by_zig(compiler: &Compiler, objects: &[PathBuf], library: &Path) -> Result<(), String> {
+    let library = std::path::absolute(library).map_err(|e| format!("linking failed, {e}"))?;
+    let (source, helpers) = (library.with_extension("helpers.c"), library.with_extension("helpers.o"));
+    std::fs::write(&source, ZIG_HELPERS).map_err(|e| format!("could not write {}, {e}", source.display()))?;
+    let mut command = compiler.command();
+    let made = command.args(["-O2", "-ffreestanding", "-fno-builtin", "-c"]).arg(&source).arg("-o").arg(&helpers).status();
+    finished(made, "compiling the helpers")?;
+    let mut command = Command::new(&compiler.program);
+    let objects = from_folder(&mut command, objects);
+    let out = |path: &Path| [std::ffi::OsStr::new("/out:"), path.as_os_str()].into_iter().collect::<std::ffi::OsString>();
+    command.args(["lld-link", "/dll", "/noentry", "/noimplib", "/nodefaultlib"]).arg(out(&library)).args(objects).arg(&helpers);
+    finished(command.status(), "linking")
 }
 
 /// runs command in the folder the objects are all in and names them from there, full paths when they're not in one
@@ -317,6 +416,37 @@ mod tests {
         let program = dir.join("my cc");
         std::fs::write(&program, b"").unwrap();
         assert_eq!(Compiler::named(program.to_str().unwrap()), Compiler::new(&program, &[]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// only a windows zig cc w/ its headers next to it has a clang to call straight
+    #[test]
+    fn a_zig_cc_w_its_headers_can_go_straight_to_its_clang() {
+        let dir = std::env::temp_dir().join(format!("3dsrecomp-zig-{}", std::process::id()));
+        for headers in ["lib/include", "lib/libc/include/any-windows-any"] {
+            std::fs::create_dir_all(dir.join(headers)).unwrap();
+        }
+        let zig = dir.join("zig.exe");
+        let straight = Compiler::new(&zig, &["cc"]).straight();
+        assert_eq!(straight.is_some(), cfg!(all(windows, target_arch = "x86_64")));
+        if let Some(straight) = straight {
+            assert!(straight.straight && straight.leading[0] == "clang" && straight.leading.contains(&"-nostdinc".to_owned()));
+        }
+        assert_eq!(Compiler::new(&zig, &[]).straight(), None);
+        assert_eq!(Compiler::new("zig", &["cc"]).straight(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// what stands in for zig's own runtime compiles
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_helpers_compile() {
+        let Some(compiler) = Compiler::find() else { return };
+        let dir = std::env::temp_dir().join(format!("3dsrecomp-helpers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helpers.c"), ZIG_HELPERS).unwrap();
+        let args = ["-O2", "-ffreestanding", "-fno-builtin", "-c", "helpers.c", "-o", "helpers.o"];
+        assert!(compiler.command().args(args).current_dir(&dir).status().unwrap().success());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

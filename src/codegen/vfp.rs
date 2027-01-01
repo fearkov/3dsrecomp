@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use super::hoist::{Covered, read, write};
+use super::hoist::{Covered, address, read, write};
 use super::{Scope, words};
 
 macro_rules! emit {
@@ -171,7 +171,7 @@ pub fn register_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bo
         // vmrs and vmsr on fpscr
         (10 | 11, 7) if (op >> 16) & 0xF == 1 => {
             if !load {
-                emit!(out, "    *ctx->fpscr = {};", if rt == 15 { scope.at(a + 8) } else { format!("ctx->r[{rt}]") });
+                emit!(out, "    VMSR({});", if rt == 15 { scope.at(a + 8) } else { format!("ctx->r[{rt}]") });
             } else if rt == 15 {
                 emit!(out, "    {{ uint32_t f = *ctx->fpscr; ctx->n = f >> 31; ctx->z = (f >> 30) & 1; ctx->c = (f >> 29) & 1; ctx->v = (f >> 28) & 1; }}");
             } else {
@@ -221,6 +221,21 @@ pub fn load_store(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     } else {
         op & 0xFF
     };
+    // a double is two words, the singles at 2N and 2N + 1
+    let registers: Vec<String> = (0..count.max(1))
+        .flat_map(|i| if double { vec![(first + i) * 2, (first + i) * 2 + 1] } else { vec![first + i] })
+        .map(|word| format!("ctx->vfp[{}]", word & 31))
+        .collect();
+    let at = if up { offset as i32 } else { -(offset as i32) };
+    if load && pre && !writeback && rn == 15 {
+        let literal = |i: usize| scope.literal((a + 8).wrapping_add_signed(at + 4 * i as i32), 4);
+        if let Some(values) = (0..registers.len()).map(literal).collect::<Option<Vec<_>>>() {
+            for (register, value) in registers.iter().zip(values) {
+                emit!(out, "    {register} = {value};");
+            }
+            return true;
+        }
+    }
     let base = if rn == 15 { scope.at(a + 8) } else { format!("ctx->r[{rn}]") };
     let start = match (up, pre && !writeback) {
         (true, true) => format!("base + 0x{offset:X}u"),
@@ -228,21 +243,15 @@ pub fn load_store(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         (false, _) => format!("base - 0x{offset:X}u"),
     };
     emit!(out, "    {{ uint32_t base = {base}, p = {start};");
-    // a double is two words, the singles at 2N and 2N + 1
-    let registers: Vec<String> = (0..count.max(1))
-        .flat_map(|i| if double { vec![(first + i) * 2, (first + i) * 2 + 1] } else { vec![first + i] })
-        .map(|word| format!("ctx->vfp[{}]", word & 31))
-        .collect();
     // vldr and vstr at base plus const, spans off the base can cover them, a word at a time
     let covered: Vec<Option<Covered>> = if pre && !writeback && rn != 15 {
-        let at = if up { offset as i32 } else { -(offset as i32) };
         (0..registers.len()).map(|i| scope.access(a, rn, at + 4 * i as i32, 4, !load)).collect()
     } else {
         Vec::new()
     };
-    if covered.iter().any(Option::is_some) {
+    if !covered.is_empty() {
         for (i, (register, covered)) in registers.iter().zip(covered).enumerate() {
-            let address = format!("p + {}u", 4 * i);
+            let address = address("base", at + 4 * i as i32);
             if load {
                 emit!(out, "    {register} = {};", read(covered, 4, &address));
             } else {

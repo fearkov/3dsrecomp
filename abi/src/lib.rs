@@ -6,20 +6,22 @@ use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::path::PathBuf;
 
+pub mod view;
+
 /// recomp.h, the generated code includes it
 pub const HEADER: &str = include_str!("../recomp.h");
 
 /// interface version, code has to match it to run
-pub const ABI: u32 = 8;
+pub const ABI: u32 = 9;
 
 /// oldest version code can be made for and still run, v4 left every svc to the host's loop and never calls Host::svc
 pub const OLDEST_ABI: u32 = 4;
 
 /// codegen version, bumped when its code runs way better or does more
 /// 2 checked itself vs memory, 3 did that way faster, 4 ran svcs w/o leaving the code
-/// 5 divided on the host, 6 answers the clock and a mutex itself
+/// 5 divided on the host, 6 answered the clock and a mutex itself, 7 reaches memory w/o looking its page up
 /// older code still runs, rebuilding gets the goodies, hosts can nag about it
-pub const GENERATION: u32 = 6;
+pub const GENERATION: u32 = 7;
 
 /// why the code handed control back
 pub const EXIT_NONE: u32 = 0;
@@ -122,6 +124,11 @@ pub struct Context {
     pub held_floor: i32,
     pub done: u32,
     pub trail: [u32; TRAIL],
+    /// from v9, where the view of the guest's memory starts (see view) and a byte per page saying if stores go right there
+    /// only code that needs_view looks at them, it never looks at read_pages and write_pages
+    /// a page whose next one is mapped but can't be stored to plainly has to say no too, stores can cross into it
+    pub view: *mut u8,
+    pub writable: *const u8,
 }
 
 /// a tick_at where no code answers GetSystemTick
@@ -138,6 +145,53 @@ pub const TRAIL: usize = 64;
 pub fn stack_limit() -> usize {
     let here = 0u8;
     (std::ptr::addr_of!(here) as usize).saturating_sub(STACK)
+}
+
+/// the FPU while v9 code runs on x86-64, flushing subnormal results to zero when the guest's fpscr asks
+/// callbacks doing math of their own want it back to normal, and following again b4 they return
+pub mod fpu {
+    /// flushes or not, as fpscr says
+    #[inline(always)]
+    pub fn follow(fpscr: u32) {
+        const FLUSH_TO_ZERO: u32 = 1 << 24;
+        set(if fpscr & FLUSH_TO_ZERO != 0 { 0x9F80 } else { 0x1F80 });
+    }
+
+    /// what everything but the code expects
+    #[inline(always)]
+    pub fn normal() {
+        set(0x1F80);
+    }
+
+    /// runs smth in the middle of the code w/ the FPU like everything else expects it, then has it back like it was
+    pub fn normally<R>(run: impl FnOnce() -> R) -> R {
+        let before = now();
+        normal();
+        let result = run();
+        set(before);
+        result
+    }
+
+    #[inline(always)]
+    fn set(_mxcsr: u32) {
+        // safe bc only rounding tiny results changes, and nothing else computes till it's back
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &_mxcsr, options(nostack, readonly, preserves_flags))
+        }
+    }
+
+    #[inline(always)]
+    fn now() -> u32 {
+        #[allow(unused_mut)]
+        let mut mxcsr = 0x1F80;
+        // safe, it just says how the FPU is
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags))
+        }
+        mxcsr
+    }
 }
 
 #[repr(C)]
@@ -339,6 +393,8 @@ pub struct Library {
     origins: *const Origins,
     /// recomp_natives, says if the C lib funcs the code runs on the host do, null when there are none
     natives: *mut u8,
+    /// was the code built to reach memory thru a view
+    needs_view: bool,
     /// the lib the tables live in, none when linked in
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
@@ -375,6 +431,10 @@ impl Library {
                 code.origins = symbol(b"recomp_origins").map_or(std::ptr::null(), |origins| origins as *const Origins);
             }
             code.natives = symbol(b"recomp_natives").map_or(std::ptr::null_mut(), |natives| natives as *mut u8);
+            code.needs_view = symbol(b"recomp_view").is_ok();
+            if code.needs_view && !view::works() {
+                return Err("it was built for a computer that can map the guest's memory in one piece, this one can't".into());
+            }
             code._library = Some(library);
             Ok(code)
         }
@@ -397,6 +457,7 @@ impl Library {
             // and gets checked against memory when the program says what it came from (gen 3 and up can), like a lib
             origins: if linked.generation >= 3 { linked.origins as *const Origins } else { std::ptr::null() },
             natives: std::ptr::null_mut(),
+            needs_view: false,
             #[cfg(feature = "load")]
             _library: None,
         })
@@ -405,6 +466,37 @@ impl Library {
     /// interface version the code was made for, OLDEST_ABI to ABI, v4 code never calls Host::svc
     pub fn abi(&self) -> u32 {
         self.abi
+    }
+
+    /// was the code built w/ RECOMP_VIEW, so its contexts need a view and writable
+    pub fn needs_view(&self) -> bool {
+        self.needs_view
+    }
+
+    /// does the code have the FPU flush its results to zero instead of looking at each (v9 on x86-64), see fpu
+    pub fn flushes(&self) -> bool {
+        cfg!(target_arch = "x86_64") && self.abi >= 9
+    }
+
+    /// runs code of this lib on ctx, w/ the stack, FPU and faults the way it needs them
+    /// fault gets ctx when code that needs_view touches a page shut to it, see view::Fault
+    ///
+    /// # Safety
+    ///
+    /// code must come from this lib and ctx be set up for it, r15 and thumb where it can start
+    pub unsafe fn enter(&self, code: Code, ctx: *mut Context, fault: view::Fault) -> u32 {
+        // safe as the caller says
+        unsafe {
+            (*ctx).stack_limit = stack_limit();
+            if self.flushes() {
+                fpu::follow(*(*ctx).fpscr);
+            }
+            let returned = if self.needs_view { view::run(code, ctx, (*ctx).view, fault, ctx as *mut c_void) } else { code(ctx) };
+            if self.flushes() {
+                fpu::normal();
+            }
+            returned
+        }
     }
 
     /// switches the C lib funcs the code runs on the host (natives) back to the title's own code when off
@@ -577,6 +669,7 @@ int main(void) {
     AT(Context, tick_floor); AT(Context, tick_cost); AT(Context, tick_at); AT(Context, ticks);
     AT(Context, wait_at); AT(Context, release_at); AT(Context, held); AT(Context, holding);
     AT(Context, held_floor); AT(Context, done); AT(Context, trail);
+    AT(Context, view); AT(Context, writable);
     SIZE(Host);
     AT(Host, read8); AT(Host, read16); AT(Host, read32); AT(Host, write8);
     AT(Host, write16); AT(Host, write32); AT(Host, interpret); AT(Host, lookup); AT(Host, svc);
@@ -647,6 +740,7 @@ int main(void) {
             generation: GENERATION,
             origins: &origins,
             natives: std::ptr::null_mut(),
+            needs_view: false,
             #[cfg(feature = "load")]
             _library: None,
         };
@@ -692,6 +786,7 @@ int main(void) {
             generation: GENERATION,
             origins: &origins,
             natives: std::ptr::null_mut(),
+            needs_view: false,
             #[cfg(feature = "load")]
             _library: None,
         };
@@ -792,7 +887,7 @@ int main(void) {
         let mut lines = Vec::new();
         at!(lines, Context, r, n, z, c, v, q, thumb, ge, exclusive, budget, exit, svc, depth, exclusive_address, tls,
             read_pages, write_pages, vfp, fpscr, host, user, stack_limit, tick_end, tick_last, tick_floor, tick_cost, tick_at, ticks,
-            wait_at, release_at, held, holding, held_floor, done, trail);
+            wait_at, release_at, held, holding, held_floor, done, trail, view, writable);
         at!(lines, Host, read8, read16, read32, write8, write16, write32, interpret, lookup, svc);
         at!(lines, Entry, address, code);
         at!(lines, Module, name, base, size, count, entries);

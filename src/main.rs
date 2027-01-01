@@ -166,7 +166,7 @@ fn port(path: &str, dir: &Path, options: &Options) {
         true
     };
     let archived = compile::check(None)
-        .and_then(|compiler| compile::objects(&compiler, code, &generated.sources, &progress, false))
+        .and_then(|compiler| compile::objects(&compiler, code, &generated.sources, false, &progress, false))
         .and_then(|objects| compile::archive(&objects, &code.join("librecomp.a")));
     if let Err(error) = archived {
         eprintln!("{error}");

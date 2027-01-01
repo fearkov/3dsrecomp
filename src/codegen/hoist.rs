@@ -46,8 +46,10 @@ const MOST: i64 = 512;
 
 /// words in an instr's C that hand control to the host or other code
 /// they can do anything to the page tables and locals get reloaded after
-const TURNS: &[&str] =
-    &["CALL(", "CALL_RETURNING(", "SVC(", "SVC_TICK(", "SVC_WAIT(", "SVC_RELEASE(", "INTERPRET(", "RETURN", "JUMP_TO(", "VFP_VECTOR(", "OUT_OF_BUDGET", "SYNC_"];
+const TURNS: &[&str] = &[
+    "CALL(", "CALL_RETURNING(", "SVC(", "SVC_TICK(", "SVC_WAIT(", "SVC_RELEASE(", "INTERPRET(", "RETURN", "JUMP_TO(", "VFP_VECTOR(", "VMSR(",
+    "OUT_OF_BUDGET", "SYNC_",
+];
 
 /// does an instr's C let the host or other code run
 fn turns(text: &str) -> bool {
@@ -157,19 +159,16 @@ pub(crate) fn plan(labels: &BTreeSet<u32>, lowered: &[(u32, &str)], accesses: &[
     plan
 }
 
+/// base plus a const as C, the header says how that becomes an addr
+pub(crate) fn address(base: &str, offset: i32) -> String {
+    if offset == 0 { base.to_owned() } else { format!("ADDRESS({base}, {offset})") }
+}
+
 /// the C taking a span, goes b4 its instr
 pub(crate) fn take(span: &Span) -> String {
-    let base = format!("ctx->r[{}]", span.base);
-    let at = match span.offset {
-        0 => base,
-        offset if offset < 0 => format!("{base} - 0x{:X}u", offset.unsigned_abs()),
-        offset => format!("{base} + 0x{offset:X}u"),
-    };
-    if span.write {
-        format!("    uint8_t *{} = mem_write_span(ctx, {at}, {}u);", span.name, span.length)
-    } else {
-        format!("    const uint8_t *{} = mem_read_span(ctx, {at}, {}u);", span.name, span.length)
-    }
+    let at = address(&format!("ctx->r[{}]", span.base), span.offset);
+    let kind = if span.write { "WRITE_SPAN" } else { "READ_SPAN" };
+    format!("    {kind}({}, {at}, {}u);", span.name, span.length)
 }
 
 /// a load of size bytes from address, thru the covering span if there is one
@@ -222,7 +221,7 @@ mod tests {
         assert_eq!(plan.covered[&(0x100, 0)].delta, 0);
         assert_eq!(plan.covered[&(0x102, 0)].delta, 4);
         assert_eq!(plan.covered.len(), 2);
-        assert_eq!(take(span), "    const uint8_t *hs0_ = mem_read_span(ctx, ctx->r[4] + 0x4u, 8u);");
+        assert_eq!(take(span), "    READ_SPAN(hs0_, ADDRESS(ctx->r[4], 4), 8u);");
     }
 
     /// a label restarts the stretch, loads and stores look separately, accesses too far apart get their own looks
@@ -255,7 +254,7 @@ mod tests {
         assert_eq!(plan.covered[&(0x208, 0)].delta, 8);
         let after: Vec<(i32, u32)> = plan.before[&0x214].iter().map(|s| (s.offset, s.length)).collect();
         assert_eq!(after, [(-4, 8)]);
-        assert_eq!(take(&plan.before[&0x214][0]), "    const uint8_t *hs2_ = mem_read_span(ctx, ctx->r[13] - 0x4u, 8u);");
+        assert_eq!(take(&plan.before[&0x214][0]), "    READ_SPAN(hs2_, ADDRESS(ctx->r[13], -4), 8u);");
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub struct Module {
     pub imports: Vec<Relocation>,
     /// what it takes from other modules w/o a name, the module and the segment tag there
     pub anonymous_imports: Vec<(String, u32)>,
+    /// addrs it writes into the main exe when loaded, as segment tags of the crs
+    pub static_relocations: Vec<Relocation>,
 }
 
 pub struct Relocation {
@@ -83,6 +85,7 @@ pub fn parse(bytes: &[u8]) -> Option<Module> {
     };
     let relocations = table(bytes, 0x128, 0x12C, 12)?.into_iter().map(relocation).collect();
     let imports = table(bytes, 0xF8, 0xFC, 12)?.into_iter().map(relocation).collect();
+    let static_relocations = table(bytes, 0x130, 0x134, 12).unwrap_or_default().into_iter().map(relocation).collect();
     // each module imported from names its anonymous symbols, a table of segment tag plus first spot it goes
     let mut anonymous_imports = Vec::new();
     for entry in table(bytes, 0xF0, 0xF4, 20)? {
@@ -100,6 +103,7 @@ pub fn parse(bytes: &[u8]) -> Option<Module> {
         relocations,
         imports,
         anonymous_imports,
+        static_relocations,
     })
 }
 
@@ -129,6 +133,12 @@ impl Module {
         let segment = self.segments.get((tag & 0xF) as usize)?;
         let offset = tag >> 4;
         (offset < segment.size).then(|| segment.offset + offset)
+    }
+
+    /// words of this module that loading it writes into, plus those the others write when they load (they do that to the exe's)
+    pub fn patched<'a>(&'a self, others: impl IntoIterator<Item = &'a Module>) -> BTreeSet<u32> {
+        let theirs = others.into_iter().flat_map(|other| &other.static_relocations);
+        self.relocations.iter().chain(&self.imports).chain(theirs).filter_map(|r| self.resolve(r.target)).collect()
     }
 
     /// the module as it looks loaded at base, bss after the file and relocs applied, for running it w/o a loader
@@ -186,7 +196,7 @@ impl Module {
                 slots.insert(target);
             }
         }
-        Some(Program { text, seeds, slots: Some(slots) })
+        Some(Program { text, seeds, slots: Some(slots), patched: self.patched([]) })
     }
 }
 

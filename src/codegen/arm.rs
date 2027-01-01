@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 
-use super::hoist::{read, write};
+use super::hoist::{self, read, write};
 use super::{Scope, call, jump, vfp, words};
 
 macro_rules! emit {
@@ -298,15 +298,21 @@ fn single_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         format!("0x{:X}u", op & 0xFFF)
     };
     let sign = if op & (1 << 23) != 0 { '+' } else { '-' };
-    let address = if pre { "oa" } else { "base" };
     let size = if byte { 1 } else { 4 };
     // at base plus a const, a span off the base can cover it
-    let covered = if op & (1 << 25) == 0 && rn != 15 {
-        let offset = if !pre { 0 } else if sign == '+' { (op & 0xFFF) as i32 } else { -((op & 0xFFF) as i32) };
-        scope.access(a, rn, offset, size, !load)
-    } else {
-        None
-    };
+    let constant = (op & (1 << 25) == 0).then(|| match (pre, sign) {
+        (false, _) => 0,
+        (true, '+') => (op & 0xFFF) as i32,
+        (true, _) => -((op & 0xFFF) as i32),
+    });
+    if let (true, false, true, Some(offset)) = (load, writeback || rd == 15, rn == 15, constant) {
+        if let Some(value) = scope.literal((a + 8).wrapping_add_signed(offset), size) {
+            emit!(out, "    ctx->r[{rd}] = {value};");
+            return true;
+        }
+    }
+    let covered = constant.filter(|_| rn != 15).and_then(|offset| scope.access(a, rn, offset, size, !load));
+    let address = &constant.map_or_else(|| if pre { "oa" } else { "base" }.to_owned(), |offset| hoist::address("base", offset));
     emit!(out, "    {{ uint32_t base = {}, oa = base {sign} {offset};", reg(scope, rn, a + 8));
     if load {
         emit!(out, "    uint32_t v = {};", read(covered, size, address));
@@ -351,7 +357,6 @@ fn extra_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         reg(scope, op & 0xF, a + 8)
     };
     let sign = if op & (1 << 23) != 0 { '+' } else { '-' };
-    let address = if pre { "oa" } else { "base" };
     let back = if writeback { format!(" ctx->r[{rn}] = oa;") } else { String::new() };
     // what a span off the base can cover, at base plus a const
     let constant = op & (1 << 22) != 0 && rn != 15;
@@ -362,6 +367,13 @@ fn extra_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         if sign == '+' { immediate } else { -immediate }
     };
     let access = |offset: i32, size: u32, write: bool| if constant { scope.access(a, rn, at + offset, size, write) } else { None };
+    let immediate = op & (1 << 22) != 0;
+    let place = |offset: i32| match (immediate, pre) {
+        (true, _) => hoist::address("base", at + offset),
+        (false, true) => hoist::address("oa", offset),
+        (false, false) => hoist::address("base", offset),
+    };
+    let (address, next) = (&place(0), &place(4));
     emit!(out, "    {{ uint32_t base = {}, oa = base {sign} {offset};", reg(scope, rn, a + 8));
     match (kind, load) {
         (1, true) => {
@@ -378,12 +390,11 @@ fn extra_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         ),
         (2, false) => {
             let (low, high) = (access(0, 4, false), access(4, 4, false));
-            let next = format!("{address} + 4");
             emit!(
                 out,
                 "    uint32_t lo = {}, hi = {};{back} ctx->r[{rd}] = lo; ctx->r[{}] = hi; }}",
                 read(low, 4, address),
-                read(high, 4, &next),
+                read(high, 4, next),
                 rd + 1
             )
         }
@@ -394,9 +405,8 @@ fn extra_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         ),
         (_, false) => {
             let (low, high) = (access(0, 4, true), access(4, 4, true));
-            let next = format!("{address} + 4");
             let (first, second) = (format!("ctx->r[{rd}]"), format!("ctx->r[{}]", rd + 1));
-            emit!(out, "    {}; {};{back} }}", write(low, 4, address, &first), write(high, 4, &next, &second))
+            emit!(out, "    {}; {};{back} }}", write(low, 4, address, &first), write(high, 4, next, &second))
         }
     }
     true

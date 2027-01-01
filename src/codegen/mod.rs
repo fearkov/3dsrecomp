@@ -19,8 +19,12 @@ use crate::overrides::Override;
 
 pub use recomp_abi::HEADER;
 
+/// stretches of literals, as start and end
+type Literals = BTreeSet<(u32, u32)>;
+
 /// what lowering one instruction may refer to
 pub(crate) struct Scope<'a> {
+    pub program: &'a Program,
     /// labels of the func being written
     pub labels: &'a BTreeSet<u32>,
     /// the C func running each func, by entry w/ bit 0 for Thumb
@@ -31,6 +35,8 @@ pub(crate) struct Scope<'a> {
     pub relative: bool,
     /// instrs left to the interpreter, they can end the run so we get entered again right after them
     pub interpreted: &'a std::cell::RefCell<Vec<u32>>,
+    /// literals that went into the C as consts so far
+    pub literals: &'a std::cell::RefCell<Literals>,
     /// loads and stores at reg plus const so far
     pub accesses: &'a std::cell::RefCell<Vec<hoist::Access>>,
     /// the page table looks they share, once worked out
@@ -50,6 +56,14 @@ impl Scope<'_> {
     /// the C func running the func at target, if any
     fn function(&self, target: u32, thumb: bool) -> Option<String> {
         self.functions.get(&(target | thumb as u32)).cloned()
+    }
+
+    /// the literal at address as C, when nothing writes there
+    /// it counts as part of the func's code from then on, so a mod changing it makes the func stale
+    fn literal(&self, address: u32, size: u32) -> Option<String> {
+        let value = self.program.constant(address, size)?;
+        self.literals.borrow_mut().insert((address, address + size));
+        Some(format!("0x{value:X}u"))
     }
 
     /// notes a load or store at reg plus const and hands back its span if it has one
@@ -98,24 +112,24 @@ fn words(out: &mut String, load: bool, words: &[String]) {
         return;
     }
     if load {
-        emit!(out, "    {{ const uint8_t *span = mem_read_span(ctx, p, {bytes}u);");
-        emit!(out, "    if (LIKELY(span)) {{");
+        emit!(out, "    {{ LOAD_SPAN(span, p, {bytes}u);");
+        emit!(out, "    if (LOADABLE(span)) {{");
         for (i, destination) in words.iter().enumerate() {
-            emit!(out, "    {destination} = load32(span + {});", i * 4);
+            emit!(out, "    {destination} = LOAD32(span, {});", i * 4);
         }
         emit!(out, "    }} else {{");
         for (i, destination) in words.iter().enumerate() {
             emit!(out, "    {destination} = mem_read32(ctx, p + {}u);", i * 4);
         }
     } else {
-        emit!(out, "    {{ uint8_t *span = mem_write_span(ctx, p, {bytes}u);");
+        emit!(out, "    {{ WRITE_SPAN(span, p, {bytes}u);");
         emit!(out, "    if (LIKELY(span)) {{");
         for (i, value) in words.iter().enumerate() {
-            emit!(out, "    store32(span + {}, {value});", i * 4);
+            emit!(out, "    STORE32(span, {}, {value});", i * 4);
         }
         emit!(out, "    }} else {{");
         for (i, value) in words.iter().enumerate() {
-            emit!(out, "    mem_write32(ctx, p + {}u, {value});", i * 4);
+            emit!(out, "    SPANLESS_WRITE32(p + {}u, {value});", i * 4);
         }
     }
     emit!(out, "    }} }}");
@@ -265,6 +279,8 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
         let include = format!("#include \"{header}\"\n\n");
         // each func's labels plus the ones after what it interprets
         let mut resumed: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        // and the literals its C holds
+        let mut held: BTreeMap<u32, Literals> = BTreeMap::new();
         for (number, (&entry, function)) in functions.iter().enumerate() {
             if source.is_empty() {
                 source.push_str("#include \"recomp.h\"\n");
@@ -277,13 +293,16 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             // plus the loads, stores and where each instr's C sits, which the shared page table looks come from
             let interpreted = std::cell::RefCell::new(Vec::new());
             let accesses = std::cell::RefCell::new(Vec::new());
+            let literals = std::cell::RefCell::new(BTreeSet::new());
             let relative = unit.module.is_some();
             let scope = Scope {
+                program: unit.program,
                 labels: &function.labels,
                 functions: &names,
                 prefix: &prefix,
                 relative,
                 interpreted: &interpreted,
+                literals: &literals,
                 accesses: &accesses,
                 plan: None,
             };
@@ -299,16 +318,19 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             let lowered: Vec<(u32, &str)> = pieces.iter().map(|(at, range)| (*at, &body[range.clone()])).collect();
             let plan = hoist::plan(&resumable.labels, &lowered, &accesses.take());
             let scope = Scope {
+                program: unit.program,
                 labels: &resumable.labels,
                 functions: &names,
                 prefix: &prefix,
                 relative,
                 interpreted: &interpreted,
+                literals: &literals,
                 accesses: &accesses,
                 plan: Some(&plan),
             };
             write_function(&mut source, unit.program, &scope, entry, &resumable, number);
             resumed.insert(entry, resumable.labels);
+            held.insert(entry, literals.take());
             size += function.instructions.len();
             if size >= FILE_SIZE {
                 sources.push(std::mem::take(&mut source));
@@ -353,7 +375,8 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             emit!(tables, "    {{0x{label:08X}u, {owner}}},");
         }
         emit!(tables, "}};\n");
-        write_origins(&mut tables, &mut origins, &prefix, unit.program, &functions, &entries);
+        let spans: Vec<Vec<(u32, u32)>> = functions.iter().map(|(entry, function)| spans(unit.program, function, &held[entry])).collect();
+        write_origins(&mut tables, &mut origins, &prefix, unit.program, &functions, &spans, &entries);
     }
     if !source.is_empty() {
         sources.push(source);
@@ -361,6 +384,7 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
 
     emit!(tables, "RECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;");
     emit!(tables, "RECOMP_EXPORT const uint32_t recomp_generation = {}u;", recomp_abi::GENERATION);
+    emit!(tables, "#ifdef RECOMP_VIEW\nRECOMP_EXPORT const uint32_t recomp_view = 1;\n#endif");
     emit!(tables, "RECOMP_EXPORT const uint32_t recomp_module_count = {};", units.len() - 1);
     emit!(tables, "RECOMP_EXPORT const Module recomp_modules[] = {{\n{modules}}};");
     emit!(tables, "RECOMP_EXPORT const Origins recomp_origins[] = {{\n{origins}}};");
@@ -377,9 +401,9 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
     files
 }
 
-/// the stretches of code a func was made from, as runs of back to back instrs
-fn spans(program: &Program, function: &Function) -> Vec<(u32, u32)> {
-    let mut spans: Vec<(u32, u32)> = Vec::new();
+/// the stretches of code a func was made from, as runs of back to back instrs and the literals its C holds, in order
+fn spans(program: &Program, function: &Function, literals: &Literals) -> Vec<(u32, u32)> {
+    let mut stretches: Vec<(u32, u32)> = literals.iter().copied().collect();
     for &address in &function.instructions {
         let size = if function.mode == Mode::Thumb {
             let op = program.text.read16(address).unwrap_or(0);
@@ -387,9 +411,14 @@ fn spans(program: &Program, function: &Function) -> Vec<(u32, u32)> {
         } else {
             4
         };
+        stretches.push((address, address + size));
+    }
+    stretches.sort_unstable();
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in stretches {
         match spans.last_mut() {
-            Some(last) if last.1 == address => last.1 = address + size,
-            _ => spans.push((address, address + size)),
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => spans.push((start, end)),
         }
     }
     spans
@@ -403,13 +432,13 @@ fn write_origins(
     prefix: &str,
     program: &Program,
     functions: &BTreeMap<u32, &Function>,
+    spans: &[Vec<(u32, u32)>],
     entries: &BTreeMap<u32, (String, u32)>,
 ) {
     let count = functions.len();
     emit!(tables, "RECOMP_HIDDEN uint8_t {prefix}recomp_stale[{}];", count.max(1));
     let starts: Vec<String> = functions.keys().map(|entry| format!("0x{entry:08X}u")).collect();
     emit!(tables, "RECOMP_HIDDEN uint32_t {prefix}recomp_starts[{}] = {{{}}};", count.max(1), starts.join(", "));
-    let spans: Vec<Vec<(u32, u32)>> = functions.values().map(|function| spans(program, function)).collect();
     let pieces = pieces(spans.iter().flatten().copied());
     if pieces.is_empty() {
         emit!(origins, "    {{0, 0, 0, 0, 0, 0, {prefix}recomp_stale, {prefix}recomp_starts}},");
@@ -587,6 +616,7 @@ mod tests {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
@@ -604,11 +634,11 @@ mod tests {
         // push {r4, r5, lr}, vpush {d8}, vpop {d8}, pop {r4, r5, pc}
         let files = files(&[0xE92D_4030, 0xED2D_8B02, 0xECBD_8B02, 0xE8BD_8030], &[]);
         let code = &files["code000.c"];
-        assert!(code.contains("mem_write_span(ctx, p, 12u)"));
-        assert!(code.contains("store32(span + 8, reg14_);"));
-        assert!(code.contains("mem_write_span(ctx, p, 8u)"));
-        assert!(code.contains("mem_read_span(ctx, p, 12u)"));
-        assert!(code.contains("next = load32(span + 8);"));
+        assert!(code.contains("WRITE_SPAN(span, p, 12u);"));
+        assert!(code.contains("STORE32(span, 8, reg14_);"));
+        assert!(code.contains("WRITE_SPAN(span, p, 8u);"));
+        assert!(code.contains("LOAD_SPAN(span, p, 12u);"));
+        assert!(code.contains("next = LOAD32(span, 8);"));
         assert!(code.contains("RETURN_TO_A(next);"));
 
         compiles("transfers", &files, &["code000.c"]);
@@ -621,13 +651,13 @@ mod tests {
         // strh r1, [r4, #16], bx lr
         let files = files(&[0xE594_0004, 0xE594_1008, 0xE584_000C, 0xE1C4_11B0, 0xE12F_FF1E], &[]);
         let code = &files["code000.c"];
-        let read = code.find("const uint8_t *hs0_ = mem_read_span(ctx, reg4_ + 0x4u, 8u);").expect("a look for the loads");
-        let write = code.find("uint8_t *hs1_ = mem_write_span(ctx, reg4_ + 0xCu, 6u);").expect("a look for the stores");
-        let first = code.find("SPAN_READ32(hs0_, 0, oa)").expect("the first load through it");
+        let read = code.find("READ_SPAN(hs0_, ADDRESS(reg4_, 4), 8u);").expect("a look for the loads");
+        let write = code.find("WRITE_SPAN(hs1_, ADDRESS(reg4_, 12), 6u);").expect("a look for the stores");
+        let first = code.find("SPAN_READ32(hs0_, 0, ADDRESS(base, 4))").expect("the first load through it");
         assert!(read < first && write < first);
-        assert!(code.contains("SPAN_READ32(hs0_, 4, oa)"));
-        assert!(code.contains("SPAN_WRITE32(hs1_, 0, oa, reg0_)"));
-        assert!(code.contains("SPAN_WRITE16(hs1_, 4, oa, (uint16_t)reg1_)"));
+        assert!(code.contains("SPAN_READ32(hs0_, 4, ADDRESS(base, 8))"));
+        assert!(code.contains("SPAN_WRITE32(hs1_, 0, ADDRESS(base, 12), reg0_)"));
+        assert!(code.contains("SPAN_WRITE16(hs1_, 4, ADDRESS(base, 16), (uint16_t)reg1_)"));
 
         compiles("hoist", &files, &["code000.c"]);
     }
@@ -650,6 +680,7 @@ mod tests {
             text: Segment { base: BASE, bytes: [0xDF28u16, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect() },
             seeds: vec![(BASE | 1, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
@@ -664,6 +695,7 @@ mod tests {
             text: Segment { base: BASE, bytes: [0xDF25u16, 0xDF14, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect() },
             seeds: vec![(BASE | 1, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
@@ -695,6 +727,7 @@ mod tests {
             text: Segment { base: BASE, bytes: [0xF000u16, 0xF801, 0x4770, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect() },
             seeds: vec![(BASE | 1, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
@@ -710,7 +743,7 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn calls_come_back_and_unwind() {
-        use recomp_abi::{Code, Context, Host, Library, EXIT_NONE, EXIT_UNWIND, STOPPED};
+        use recomp_abi::{Code, Context, Host, EXIT_NONE, EXIT_UNWIND, STOPPED};
         use std::sync::atomic::{AtomicBool, Ordering};
 
         static WRONG: AtomicBool = AtomicBool::new(false);
@@ -748,7 +781,7 @@ mod tests {
             (*ctx).exit = EXIT_UNWIND;
         }
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
-            (*((*ctx).user as *const Library)).lookup(address)
+            (*((*ctx).user as *const Guest)).library.lookup(address)
         }
         static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
 
@@ -768,107 +801,64 @@ mod tests {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry), (BASE + 0x2C, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
-        let library = library("run", &program);
-
         // guest stack, directly reachable
         const STACK_TOP: u32 = 0x0810_0000;
-        let mut stack = vec![0u8; 0x8_0000];
-        let mut read_pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
-        for (i, page) in stack.chunks_mut(0x1000).enumerate() {
-            read_pages[(STACK_TOP as usize - 0x8_0000) / 0x1000 + i] = page.as_mut_ptr();
-        }
-        let write_pages = read_pages.clone();
-        let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
-        let mut ctx = Context {
-            r: [0; 16],
-            n: 0,
-            z: 0,
-            c: 0,
-            v: 0,
-            q: 0,
-            thumb: 0,
-            ge: 0,
-            exclusive: 0,
-            budget: 0,
-            exit: 0,
-            svc: 0,
-            depth: 0,
-            exclusive_address: 0,
-            tls: 0,
-            read_pages: read_pages.as_ptr(),
-            write_pages: write_pages.as_ptr(),
-            vfp: vfp.as_mut_ptr(),
-            fpscr: &mut fpscr,
-            host: &HOST,
-            user: &library as *const Library as *mut std::ffi::c_void,
-            stack_limit: 0,
-            tick_end: 0,
-            tick_last: 0,
-            tick_floor: i32::MAX,
-            tick_cost: 0,
-            tick_at: recomp_abi::NO_TICKS,
-            ticks: 0,
-            wait_at: recomp_abi::NO_TICKS,
-            release_at: recomp_abi::NO_TICKS,
-            held: 0,
-            holding: 0,
-            held_floor: recomp_abi::NOTHING_HELD,
-            done: 0,
-            trail: [0; recomp_abi::TRAIL],
-        };
-        // where the guest returns to the host, no code lives there
-        const DONE: u32 = 0x0020_0000;
-        // runs from r15 till the guest returns to DONE, counting host entries and how many unwound
-        let run = |ctx: &mut Context| {
-            let (mut entries, mut unwound) = (0, 0);
-            while ctx.r[15] != DONE {
-                let code = library.lookup(ctx.r[15] | ctx.thumb as u32).expect("code for r15");
-                ctx.exit = EXIT_NONE;
-                ctx.budget = i32::MAX;
-                ctx.stack_limit = recomp_abi::stack_limit();
-                // safe bc the code came from the lib and the context has what it needs
-                let back = unsafe { code(ctx) };
-                entries += 1;
-                match ctx.exit {
-                    EXIT_NONE => assert_eq!(back, ctx.r[15]),
-                    EXIT_UNWIND => {
-                        assert_eq!(back, STOPPED);
-                        assert_eq!(ctx.r[15], BASE + 0x2C, "unwound on the way into r");
-                        unwound += 1;
+        for guest in Guest::both("run", &program, STACK_TOP - 0x8_0000, 0x8_0000) {
+            let mut ctx = guest.context(&HOST);
+            // where the guest returns to the host, no code lives there
+            const DONE: u32 = 0x0020_0000;
+            // runs from r15 till the guest returns to DONE, counting host entries and how many unwound
+            let run = |ctx: &mut Context| {
+                let (mut entries, mut unwound) = (0, 0);
+                while ctx.r[15] != DONE {
+                    let code = guest.library.lookup(ctx.r[15] | ctx.thumb as u32).expect("code for r15");
+                    ctx.exit = EXIT_NONE;
+                    ctx.budget = i32::MAX;
+                    // safe bc the code came from the lib and the context has what it needs
+                    let back = unsafe { guest.library.enter(code, ctx, Guest::fault) };
+                    entries += 1;
+                    match ctx.exit {
+                        EXIT_NONE => assert_eq!(back, ctx.r[15]),
+                        EXIT_UNWIND => {
+                            assert_eq!(back, STOPPED);
+                            assert_eq!(ctx.r[15], BASE + 0x2C, "unwound on the way into r");
+                            unwound += 1;
+                        }
+                        other => panic!("exit {other}"),
                     }
-                    other => panic!("exit {other}"),
                 }
-            }
-            (entries, unwound)
-        };
+                (entries, unwound)
+            };
 
-        ctx.r[13] = STACK_TOP;
-        ctx.r[14] = DONE;
-        ctx.r[15] = BASE;
-        let (entries, unwound) = run(&mut ctx);
-        // g came back past the add and the call to h
-        assert_eq!(ctx.r[0], 100);
-        assert_eq!((entries, unwound, ctx.r[13]), (1, 0, STACK_TOP));
+            ctx.r[13] = STACK_TOP;
+            ctx.r[14] = DONE;
+            ctx.r[15] = BASE;
+            let (entries, unwound) = run(&mut ctx);
+            // g came back past the add and the call to h
+            assert_eq!(ctx.r[0], 100);
+            assert_eq!((entries, unwound, ctx.r[13]), (1, 0, STACK_TOP));
 
-        let deep = 60_000;
-        ctx.r[0] = deep;
-        ctx.r[1] = 0;
-        ctx.r[14] = DONE;
-        ctx.r[15] = BASE + 0x2C;
-        let (entries, unwound) = run(&mut ctx);
-        assert_eq!((ctx.r[0], ctx.r[1], ctx.r[13]), (0, deep, STACK_TOP));
-        assert!(unwound >= 1 && entries > unwound, "{entries} entries, {unwound} unwound");
-        assert!(!WRONG.load(Ordering::Relaxed), "the code asked the host for more than lookups");
+            let deep = 60_000;
+            ctx.r[0] = deep;
+            ctx.r[1] = 0;
+            ctx.r[14] = DONE;
+            ctx.r[15] = BASE + 0x2C;
+            let (entries, unwound) = run(&mut ctx);
+            assert_eq!((ctx.r[0], ctx.r[1], ctx.r[13]), (0, deep, STACK_TOP));
+            assert!(unwound >= 1 && entries > unwound, "{entries} entries, {unwound} unwound");
+            assert!(!WRONG.load(Ordering::Relaxed), "the code asked the host for more than lookups");
+        }
     }
 
-    /// the code for program, built and loaded, in a folder named after test while it builds
+    /// the code for program, built and loaded, in a folder named after test while it builds, reaching memory thru a view or tables
     #[cfg(feature = "host")]
-    fn library(test: &str, program: &Program) -> recomp_abi::Library {
+    fn library(test: &str, program: &Program, view: bool) -> recomp_abi::Library {
         let analysis = discover::analyze(program);
         let units = [Unit { module: None, program, analysis: &analysis }];
         let files = generate(&units, &[]);
-        let dir = std::env::temp_dir().join(format!("3dsrecomp-{test}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("3dsrecomp-{test}-{view}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, text) in &files {
             std::fs::write(dir.join(name), text).unwrap();
@@ -876,17 +866,90 @@ mod tests {
         let sources: Vec<String> = files.iter().map(|(name, _)| name.clone()).filter(|name| name.ends_with(".c")).collect();
         let path = dir.join(recomp_abi::library_name(1));
         let compiler = crate::compile::check(None).expect("a C compiler");
-        crate::compile::compile(&compiler, &dir, &sources, &path, &|_, _| true, false).unwrap();
+        crate::compile::compile_as(&compiler, &dir, &sources, &path, view, &|_, _| true, false).unwrap();
         let library = recomp_abi::Library::open(&path).unwrap();
+        assert_eq!(library.needs_view(), view);
         std::fs::remove_dir_all(&dir).ok();
         library
+    }
+
+    /// a lib and the guest memory it runs on, len bytes at start, all plain
+    #[cfg(feature = "host")]
+    struct Guest {
+        library: recomp_abi::Library,
+        object: recomp_abi::view::Object,
+        view: Option<recomp_abi::view::View>,
+        start: u32,
+        pages: Vec<*mut u8>,
+        writable: Vec<u8>,
+        vfp: Box<[u32; 32]>,
+        fpscr: Box<u32>,
+    }
+
+    #[cfg(feature = "host")]
+    impl Guest {
+        /// program on page tables, and on a view where this computer can
+        fn both(test: &str, program: &Program, start: u32, len: usize) -> Vec<Guest> {
+            let ways: &[bool] = if recomp_abi::view::works() { &[false, true] } else { &[false] };
+            ways.iter().map(|&view| Guest::new(library(test, program, view), start, len)).collect()
+        }
+
+        fn new(library: recomp_abi::Library, start: u32, len: usize) -> Guest {
+            use recomp_abi::view::{Object, View};
+            let object = Object::new(len);
+            let view = library.needs_view().then(|| {
+                let mut view = View::new().unwrap();
+                assert!(view.show(start, &object, 0, len));
+                view
+            });
+            let (mut pages, mut writable) = (vec![std::ptr::null_mut(); 1 << 20], vec![0; 1 << 20]);
+            // one way or the other, never both, so code going the wrong way shows
+            for page in 0..len / 0x1000 {
+                let index = (start as usize >> 12) + page;
+                match view {
+                    Some(_) => writable[index] = 1,
+                    // safe, in the object
+                    None => pages[index] = unsafe { object.as_ptr().add(page * 0x1000) },
+                }
+            }
+            Guest { library, object, view, start, pages, writable, vfp: Box::default(), fpscr: Box::default() }
+        }
+
+        /// a context for the lib's code, answering no svc itself
+        fn context(&self, host: &'static recomp_abi::Host) -> recomp_abi::Context {
+            // safe bc zeros and nulls are fine for all of it, what isn't gets set
+            let mut ctx: recomp_abi::Context = unsafe { std::mem::zeroed() };
+            (ctx.read_pages, ctx.write_pages) = (self.pages.as_ptr(), self.pages.as_ptr());
+            (ctx.view, ctx.writable) = (self.view.as_ref().map_or(std::ptr::null_mut(), |view| view.base()), self.writable.as_ptr());
+            (ctx.vfp, ctx.fpscr) = (self.vfp.as_ptr() as *mut u32, &raw const *self.fpscr as *mut u32);
+            (ctx.host, ctx.user) = (host, self as *const Guest as *mut std::ffi::c_void);
+            (ctx.tick_floor, ctx.held_floor) = (i32::MAX, recomp_abi::NOTHING_HELD);
+            ctx
+        }
+
+        fn write32(&self, address: u32, value: u32) {
+            let at = (address - self.start) as usize;
+            assert!(at + 4 <= self.object.len());
+            // safe, in the object
+            unsafe { (self.object.as_ptr().add(at) as *mut u32).write_unaligned(value) };
+        }
+
+        /// what a view's code gets for an addr w/ nothing at it, zeros
+        unsafe fn fault(ctx: *mut std::ffi::c_void, address: u32, _once: bool) -> bool {
+            // safe bc enter passes the context, whose user is the guest, and the code waits meanwhile
+            unsafe {
+                let guest = &mut *((*(ctx as *mut recomp_abi::Context)).user as *mut Guest);
+                guest.view.as_mut().unwrap().fill(address);
+            }
+            false
+        }
     }
 
     /// GetSystemTick for real, the code answers it at the one spot the host allows while budget > floor, host answers the rest
     #[cfg(feature = "host")]
     #[test]
     fn the_code_reads_the_clock_where_the_host_lets_it() {
-        use recomp_abi::{Code, Context, Host, Library, EXIT_NONE};
+        use recomp_abi::{Code, Context, Host, EXIT_NONE};
         use std::sync::atomic::{AtomicU32, Ordering};
 
         static ASKED: AtomicU32 = AtomicU32::new(0);
@@ -911,7 +974,7 @@ mod tests {
             (*ctx).r[1] = 0;
         }
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
-            (*((*ctx).user as *const Library)).lookup(address)
+            (*((*ctx).user as *const Guest)).library.lookup(address)
         }
         static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
 
@@ -921,69 +984,33 @@ mod tests {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
-        let library = library("ticks", &program);
-        let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
-        let pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
-        let mut ctx = Context {
-            r: [0; 16],
-            n: 0,
-            z: 0,
-            c: 0,
-            v: 0,
-            q: 0,
-            thumb: 0,
-            ge: 0,
-            exclusive: 0,
-            budget: 0,
-            exit: 0,
-            svc: 0,
-            depth: 0,
-            exclusive_address: 0,
-            tls: 0,
-            read_pages: pages.as_ptr(),
-            write_pages: pages.as_ptr(),
-            vfp: vfp.as_mut_ptr(),
-            fpscr: &mut fpscr,
-            host: &HOST,
-            user: &library as *const Library as *mut std::ffi::c_void,
-            stack_limit: 0,
-            tick_end: 1000,
-            tick_last: 0,
-            tick_floor: 10,
-            tick_cost: 150,
-            tick_at: BASE + 4,
-            ticks: 0,
-            wait_at: recomp_abi::NO_TICKS,
-            release_at: recomp_abi::NO_TICKS,
-            held: 0,
-            holding: 0,
-            held_floor: recomp_abi::NOTHING_HELD,
-            done: 0,
-            trail: [0; recomp_abi::TRAIL],
-        };
-        let run = |ctx: &mut Context, floor: i32| {
-            ASKED.store(0, Ordering::Relaxed);
-            (ctx.r[14], ctx.r[15], ctx.budget, ctx.ticks, ctx.tick_floor) = (0x0020_0000, BASE, 500, 0, floor);
-            ctx.exit = EXIT_NONE;
-            ctx.stack_limit = recomp_abi::stack_limit();
-            let code = library.lookup(BASE).expect("code for the program");
-            // safe bc the code came from the lib and the context has what it needs
-            let back = unsafe { code(ctx) };
-            assert_eq!((back, ctx.exit), (0x0020_0000, EXIT_NONE));
-            ASKED.load(Ordering::Relaxed)
-        };
+        for guest in Guest::both("ticks", &program, 0x0810_0000, 0x1000) {
+            let mut ctx = guest.context(&HOST);
+            (ctx.tick_end, ctx.tick_floor, ctx.tick_cost, ctx.tick_at) = (1000, 10, 150, BASE + 4);
+            let run = |ctx: &mut Context, floor: i32| {
+                ASKED.store(0, Ordering::Relaxed);
+                (ctx.r[14], ctx.r[15], ctx.budget, ctx.ticks, ctx.tick_floor) = (0x0020_0000, BASE, 500, 0, floor);
+                ctx.exit = EXIT_NONE;
+                let code = guest.library.lookup(BASE).expect("code for the program");
+                // safe bc the code came from the lib and the context has what it needs
+                let back = unsafe { guest.library.enter(code, ctx, Guest::fault) };
+                assert_eq!((back, ctx.exit), (0x0020_0000, EXIT_NONE));
+                ASKED.load(Ordering::Relaxed)
+            };
 
-        // 1st is the code's (clock minus budget), 2nd the host's, w/ the addr after it not the one the host named
-        assert_eq!(run(&mut ctx, 10), 1);
-        assert_eq!((ctx.r[0], ctx.ticks), (7, 1));
-        assert_eq!(ctx.r[2] as u64, ctx.tick_last);
-        assert!((1000 - 500..=1000 - 496).contains(&ctx.tick_last), "{}", ctx.tick_last);
-        assert_eq!(ctx.budget, 500 - 4 - 150, "four instructions and a tick");
+            // 1st is the code's (clock minus budget), 2nd the host's, w/ the addr after it not the one the host named
+            assert_eq!(run(&mut ctx, 10), 1);
+            assert_eq!((ctx.r[0], ctx.ticks), (7, 1));
+            assert_eq!(ctx.r[2] as u64, ctx.tick_last);
+            assert!((1000 - 500..=1000 - 496).contains(&ctx.tick_last), "{}", ctx.tick_last);
+            assert_eq!(ctx.budget, 500 - 4 - 150, "four instructions and a tick");
 
-        // budget at or below the floor, host answers both
-        assert_eq!(run(&mut ctx, 500), 2);
-        assert_eq!((ctx.r[0], ctx.r[2], ctx.ticks, ctx.budget), (7, 7, 0, 500 - 4));
+            // budget at or below the floor, host answers both
+            assert_eq!(run(&mut ctx, 500), 2);
+            assert_eq!((ctx.r[0], ctx.r[2], ctx.ticks, ctx.budget), (7, 7, 0, 500 - 4));
+        }
     }
 
     /// WaitSynchronizationN and ReleaseMutex for real
@@ -992,7 +1019,7 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn the_code_takes_the_mutex_the_host_lends_it() {
-        use recomp_abi::{Code, Context, Host, Library, EXIT_NONE, TRAIL};
+        use recomp_abi::{Code, Context, Host, EXIT_NONE, TRAIL};
         use std::sync::Mutex;
 
         static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -1019,7 +1046,7 @@ mod tests {
             }
         }
         unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
-            (*((*ctx).user as *const Library)).lookup(address)
+            (*((*ctx).user as *const Guest)).library.lookup(address)
         }
         static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
 
@@ -1029,98 +1056,61 @@ mod tests {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
-        let library = library("mutex", &program);
         // where the handles are, a reachable page and its last word
         const HANDLES: u32 = 0x0810_0000;
         const HELD: u32 = 0x0001_0012;
-        let mut page = vec![0u8; 0x1000];
-        page[..4].copy_from_slice(&HELD.to_le_bytes());
-        page[0xFFC..].copy_from_slice(&HELD.to_le_bytes());
-        page[8..12].copy_from_slice(&0x0001_0013u32.to_le_bytes());
-        let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
-        pages[HANDLES as usize >> 12] = page.as_mut_ptr();
-        let (mut vfp, mut fpscr) = ([0u32; 32], 0u32);
-        let mut ctx = Context {
-            r: [0; 16],
-            n: 0,
-            z: 0,
-            c: 0,
-            v: 0,
-            q: 0,
-            thumb: 0,
-            ge: 0,
-            exclusive: 0,
-            budget: 0,
-            exit: 0,
-            svc: 0,
-            depth: 0,
-            exclusive_address: 0,
-            tls: 0,
-            read_pages: pages.as_ptr(),
-            write_pages: pages.as_ptr(),
-            vfp: vfp.as_mut_ptr(),
-            fpscr: &mut fpscr,
-            host: &HOST,
-            user: &library as *const Library as *mut std::ffi::c_void,
-            stack_limit: 0,
-            tick_end: 1000,
-            tick_last: 0,
-            tick_floor: 10,
-            tick_cost: 150,
-            tick_at: BASE + 0x10,
-            ticks: 0,
-            wait_at: BASE + 4,
-            release_at: BASE + 0xC,
-            held: HELD,
-            holding: 0,
-            held_floor: 10,
-            done: 0,
-            trail: [0; TRAIL],
-        };
-        // runs the program from the top w/ the handles at handles, count of them, the released handle in r5, and floor
-        let run = |ctx: &mut Context, handles: u32, count: u32, floor: i32| {
-            ASKED.lock().unwrap().clear();
-            (ctx.r[14], ctx.r[15], ctx.budget, ctx.ticks) = (0x0020_0000, BASE, 500, 0);
-            (ctx.r[1], ctx.r[2], ctx.r[5], ctx.held_floor) = (handles, count, HELD, floor);
-            ctx.exit = EXIT_NONE;
-            ctx.stack_limit = recomp_abi::stack_limit();
-            let code = library.lookup(BASE).expect("code for the program");
-            // safe bc the code came from the lib and the context has what it needs
-            let back = unsafe { code(ctx) };
-            assert_eq!((back, ctx.exit), (0x0020_0000, EXIT_NONE));
-            std::mem::take(&mut *ASKED.lock().unwrap())
-        };
+        for guest in Guest::both("mutex", &program, HANDLES, 0x1000) {
+            guest.write32(HANDLES, HELD);
+            guest.write32(HANDLES + 0xFFC, HELD);
+            guest.write32(HANDLES + 8, 0x0001_0013);
+            let mut ctx = guest.context(&HOST);
+            (ctx.tick_end, ctx.tick_floor, ctx.tick_cost, ctx.tick_at) = (1000, 10, 150, BASE + 0x10);
+            (ctx.wait_at, ctx.release_at, ctx.held, ctx.held_floor) = (BASE + 4, BASE + 0xC, HELD, 10);
+            // runs the program from the top w/ the handles at handles, count of them, the released handle in r5, and floor
+            let run = |ctx: &mut Context, handles: u32, count: u32, floor: i32| {
+                ASKED.lock().unwrap().clear();
+                (ctx.r[14], ctx.r[15], ctx.budget, ctx.ticks) = (0x0020_0000, BASE, 500, 0);
+                (ctx.r[1], ctx.r[2], ctx.r[5], ctx.held_floor) = (handles, count, HELD, floor);
+                ctx.exit = EXIT_NONE;
+                let code = guest.library.lookup(BASE).expect("code for the program");
+                // safe bc the code came from the lib and the context has what it needs
+                let back = unsafe { guest.library.enter(code, ctx, Guest::fault) };
+                assert_eq!((back, ctx.exit), (0x0020_0000, EXIT_NONE));
+                std::mem::take(&mut *ASKED.lock().unwrap())
+            };
 
-        // the code takes it, drops it and reads the clock, all by itself
-        ctx.done = 0;
-        assert_eq!(run(&mut ctx, HANDLES, 1, 10), []);
-        assert_eq!((ctx.holding, ctx.done, ctx.ticks, ctx.r[0], ctx.r[1]), (0, 3, 1, ctx.tick_last as u32, 0));
-        assert!((1000 - 500..=1000 - 495).contains(&ctx.tick_last), "{}", ctx.tick_last);
-        assert_eq!(ctx.trail[..3], [BASE + 4, BASE + 0xC, BASE + 0x10]);
-        assert_eq!(ctx.budget, 500 - 5 - 150, "five instructions and a tick");
-        // last word of a page, held once already
-        (ctx.holding, ctx.done) = (1, 0);
-        assert_eq!(run(&mut ctx, HANDLES + 0xFFC, 1, 10), []);
-        assert_eq!((ctx.holding, ctx.done), (1, 3));
-        // the trail wraps around
-        (ctx.holding, ctx.done) = (0, TRAIL as u32 - 1);
-        assert_eq!(run(&mut ctx, HANDLES, 1, 10), []);
-        assert_eq!((ctx.done, ctx.trail[TRAIL - 1], ctx.trail[0], ctx.trail[1]), (TRAIL as u32 + 2, BASE + 4, BASE + 0xC, BASE + 0x10));
-        ctx.done = 0;
+            // the code takes it, drops it and reads the clock, all by itself
+            ctx.done = 0;
+            assert_eq!(run(&mut ctx, HANDLES, 1, 10), []);
+            assert_eq!((ctx.holding, ctx.done, ctx.ticks, ctx.r[0], ctx.r[1]), (0, 3, 1, ctx.tick_last as u32, 0));
+            assert!((1000 - 500..=1000 - 495).contains(&ctx.tick_last), "{}", ctx.tick_last);
+            assert_eq!(ctx.trail[..3], [BASE + 4, BASE + 0xC, BASE + 0x10]);
+            assert_eq!(ctx.budget, 500 - 5 - 150, "five instructions and a tick");
+            // last word of a page, held once already
+            (ctx.holding, ctx.done) = (1, 0);
+            assert_eq!(run(&mut ctx, HANDLES + 0xFFC, 1, 10), []);
+            assert_eq!((ctx.holding, ctx.done), (1, 3));
+            // the trail wraps around
+            (ctx.holding, ctx.done) = (0, TRAIL as u32 - 1);
+            assert_eq!(run(&mut ctx, HANDLES, 1, 10), []);
+            assert_eq!((ctx.done, ctx.trail[TRAIL - 1], ctx.trail[0], ctx.trail[1]), (TRAIL as u32 + 2, BASE + 4, BASE + 0xC, BASE + 0x10));
+            ctx.done = 0;
 
-        // host answers another handle, two of them, one past the page or on none, and releasing a mutex the thread doesn't hold
-        assert_eq!(run(&mut ctx, HANDLES + 8, 1, 10), [0x25, 0x14]);
-        assert_eq!(run(&mut ctx, HANDLES, 2, 10), [0x25, 0x14]);
-        assert_eq!(run(&mut ctx, HANDLES + 0xFFE, 1, 10), [0x25, 0x14]);
-        assert_eq!(run(&mut ctx, HANDLES + 0x1000, 1, 10), [0x25, 0x14]);
-        // only the ticks went in the trail
-        assert_eq!((ctx.holding, ctx.done, ctx.ticks), (0, 4, 1));
-        assert_eq!(ctx.trail[..4], [BASE + 0x10; 4]);
-        // plus waits and releases at or below the floor, not the tick
-        ctx.done = 0;
-        assert_eq!(run(&mut ctx, HANDLES, 1, 500), [0x25, 0x14]);
-        assert_eq!((ctx.holding, ctx.done, ctx.ticks), (0, 1, 1));
+            // host answers another handle, two of them, one past the page or on none, and releasing a mutex the thread doesn't hold
+            assert_eq!(run(&mut ctx, HANDLES + 8, 1, 10), [0x25, 0x14]);
+            assert_eq!(run(&mut ctx, HANDLES, 2, 10), [0x25, 0x14]);
+            assert_eq!(run(&mut ctx, HANDLES + 0xFFE, 1, 10), [0x25, 0x14]);
+            assert_eq!(run(&mut ctx, HANDLES + 0x1000, 1, 10), [0x25, 0x14]);
+            // only the ticks went in the trail
+            assert_eq!((ctx.holding, ctx.done, ctx.ticks), (0, 4, 1));
+            assert_eq!(ctx.trail[..4], [BASE + 0x10; 4]);
+            // plus waits and releases at or below the floor, not the tick
+            ctx.done = 0;
+            assert_eq!(run(&mut ctx, HANDLES, 1, 500), [0x25, 0x14]);
+            assert_eq!((ctx.holding, ctx.done, ctx.ticks), (0, 1, 1));
+        }
     }
 
     /// compiles sources among files in their own folder named after test, panics w/ the compiler's whining if they don't
@@ -1132,9 +1122,11 @@ mod tests {
         }
         let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
         let compiler = crate::compile::check(None).expect("a C compiler");
-        let built = crate::compile::objects(&compiler, &dir, &sources, &|_, _| true, false);
+        let built = [false, true].map(|view| crate::compile::objects(&compiler, &dir, &sources, view, &|_, _| true, false));
         std::fs::remove_dir_all(&dir).ok();
-        built.unwrap();
+        for built in built {
+            built.unwrap();
+        }
     }
 
     /// every func checks its stale flag first, the tables say what it came from, a span per run of instrs and their bytes' hash
@@ -1172,6 +1164,7 @@ mod tests {
             text: Segment { base: BASE, bytes: [0xEB00_0000u32, 0xE12F_FF1E, 0xE12F_FF1E].iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         };
         let analysis = discover::analyze(&program);
         let units = [

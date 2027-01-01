@@ -1,12 +1,14 @@
 //! checks recompiled code vs the interpreter
 //! both run a func from the same made up state on their own copy of the title's memory, any difference after is a bug in one of them
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use zakuro_cpu::{Bus, Cpu, Exit};
 
-use crate::abi::{self, Code, Context, Host, Library};
+use crate::abi::view::{Object, View};
+use crate::abi::{self, fpu, Code, Context, Host, Library};
 
 const PAGE_SIZE: usize = 0x1000;
 /// return addr funcs get called with, nothing maps it
@@ -31,65 +33,133 @@ pub struct Region {
     pub writable: bool,
 }
 
+/// a region's place in the object holding them all
+#[derive(Clone, Copy)]
+struct Placed {
+    base: u32,
+    offset: usize,
+    len: usize,
+    writable: bool,
+}
+
 pub struct Memory {
-    regions: Vec<Region>,
+    object: Object,
+    regions: Vec<Placed>,
     read_pages: Vec<*mut u8>,
     write_pages: Vec<*mut u8>,
+    /// the same memory for code that takes a view, and what it may store to right there
+    view: Option<View>,
+    writable: Vec<u8>,
+    /// accesses where nothing's mapped, and the pages they were on
     faults: u64,
+    faulted: BTreeSet<u32>,
 }
 
 impl Memory {
-    pub fn new(mut regions: Vec<Region>) -> Memory {
+    pub fn new(regions: Vec<Region>) -> Memory {
+        let mut placed = Vec::new();
+        let mut len = 0;
+        for region in &regions {
+            let size = region.bytes.len().next_multiple_of(PAGE_SIZE);
+            placed.push(Placed { base: region.base, offset: len, len: size, writable: region.writable });
+            len += size;
+        }
+        let mut memory = Memory::blank(placed, len);
+        for (i, region) in regions.iter().enumerate() {
+            memory.bytes_mut(i)[..region.bytes.len()].copy_from_slice(&region.bytes);
+        }
+        memory
+    }
+
+    /// regions full of zeros
+    fn blank(regions: Vec<Placed>, len: usize) -> Memory {
+        let object = Object::new(len);
         let mut read_pages = vec![null_mut(); 1 << 20];
         let mut write_pages = vec![null_mut(); 1 << 20];
-        for region in &mut regions {
-            region.bytes.resize(region.bytes.len().next_multiple_of(PAGE_SIZE), 0);
-            for (i, page) in region.bytes.chunks_mut(PAGE_SIZE).enumerate() {
+        for region in &regions {
+            for i in 0..region.len / PAGE_SIZE {
                 let index = (region.base as usize >> 12) + i;
-                read_pages[index] = page.as_mut_ptr();
+                // safe, in the object
+                read_pages[index] = unsafe { object.as_ptr().add(region.offset + i * PAGE_SIZE) };
                 if region.writable {
-                    write_pages[index] = page.as_mut_ptr();
+                    write_pages[index] = read_pages[index];
                 }
             }
         }
-        Memory { regions, read_pages, write_pages, faults: 0 }
+        Memory { object, regions, read_pages, write_pages, view: None, writable: Vec::new(), faults: 0, faulted: BTreeSet::new() }
+    }
+
+    fn bytes(&self, region: usize) -> &[u8] {
+        let Placed { offset, len, .. } = self.regions[region];
+        // safe, in the object, and nothing runs on it meanwhile
+        unsafe { std::slice::from_raw_parts(self.object.as_ptr().add(offset), len) }
+    }
+
+    fn bytes_mut(&mut self, region: usize) -> &mut [u8] {
+        let Placed { offset, len, .. } = self.regions[region];
+        // safe, same
+        unsafe { std::slice::from_raw_parts_mut(self.object.as_ptr().add(offset), len) }
     }
 
     fn duplicate(&self) -> Memory {
-        let regions = self
-            .regions
-            .iter()
-            .map(|r| Region { base: r.base, bytes: r.bytes.clone(), writable: r.writable })
-            .collect();
-        Memory::new(regions)
+        let mut copy = Memory::blank(self.regions.clone(), self.object.len());
+        for region in 0..self.regions.len() {
+            copy.bytes_mut(region).copy_from_slice(self.bytes(region));
+        }
+        copy
+    }
+
+    /// makes the view, for code that needs one
+    fn show(&mut self) {
+        let mut view = View::new().expect("a view of the memory");
+        for region in &self.regions {
+            assert!(view.show(region.base, &self.object, region.offset, region.len), "no view of {:08X}", region.base);
+        }
+        self.view = Some(view);
+        let plain = |page: usize| self.read_pages[page].is_null() || !self.write_pages[page].is_null();
+        self.writable = (0..1 << 20).map(|page| (!self.write_pages[page].is_null() && plain((page + 1) & 0xF_FFFF)) as u8).collect();
     }
 
     fn copy_from(&mut self, other: &Memory) {
-        for (region, source) in self.regions.iter_mut().zip(&other.regions) {
-            if region.writable {
-                region.bytes.copy_from_slice(&source.bytes);
+        for region in 0..self.regions.len() {
+            if self.regions[region].writable {
+                self.bytes_mut(region).copy_from_slice(other.bytes(region));
             }
         }
         self.faults = 0;
+        let faulted = std::mem::take(&mut self.faulted);
+        if let Some(view) = &mut self.view {
+            for page in faulted {
+                if self.read_pages[page as usize].is_null() {
+                    view.hide(page << 12, PAGE_SIZE);
+                }
+            }
+        }
+    }
+
+    fn fault(&mut self, address: u32) {
+        self.faults += 1;
+        self.faulted.insert(address >> 12);
     }
 
     /// first addr whose byte differs between two copies, two NaNs count as equal whatever their bits
     fn first_difference(&self, other: &Memory) -> Option<u32> {
-        self.regions.iter().zip(&other.regions).filter(|(region, _)| region.writable).find_map(|(a, b)| {
+        (0..self.regions.len()).filter(|&region| self.regions[region].writable).find_map(|region| {
+            let (a, b) = (self.bytes(region), other.bytes(region));
             let mut i = 0;
-            while i < a.bytes.len() {
-                if a.bytes[i] == b.bytes[i] {
+            while i < a.len() {
+                if a[i] == b[i] {
                     i += 1;
                     continue;
                 }
                 let word = i & !3;
                 let double = i & !7;
-                if nans(&a.bytes, &b.bytes, double, 8) {
+                if nans(a, b, double, 8) {
                     i = double + 8;
-                } else if nans(&a.bytes, &b.bytes, word, 4) {
+                } else if nans(a, b, word, 4) {
                     i = word + 4;
                 } else {
-                    return Some(a.base + i as u32);
+                    return Some(self.regions[region].base + i as u32);
                 }
             }
             None
@@ -121,7 +191,7 @@ impl Bus for Memory {
     fn read8(&mut self, address: u32) -> u8 {
         let page = self.read_pages[(address >> 12) as usize];
         if page.is_null() {
-            self.faults += 1;
+            self.fault(address);
             return 0;
         }
         // safe bc a mapped page is PAGE_SIZE bytes of a region's buffer
@@ -139,7 +209,7 @@ impl Bus for Memory {
     fn write8(&mut self, address: u32, value: u8) {
         let page = self.write_pages[(address >> 12) as usize];
         if page.is_null() {
-            self.faults += 1;
+            self.fault(address);
             return;
         }
         // safe, same as read8
@@ -236,7 +306,11 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
         let ctx = &mut *ctx;
         load(ctx, &mut run.cpu);
         run.cpu.regs[15] = address;
+        fpu::normal();
         let exit = run.cpu.step(&mut run.memory);
+        if (*run.library).flushes() {
+            fpu::follow(run.cpu.vfp.fpscr);
+        }
         store(&run.cpu, ctx);
         run.fallbacks += 1;
         let step = if ctx.thumb != 0 { 2 } else { 4 };
@@ -262,6 +336,18 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             (*ctx).exit = abi::EXIT_SVC;
         }
     }
+}
+
+/// code read a page of a view w/ nothing there, gets zeros like the interpreter
+unsafe fn fault(ctx: *mut c_void, address: u32, _once: bool) -> bool {
+    unsafe {
+        let run = run_of(ctx as *mut Context);
+        run.memory.fault(address);
+        if let Some(view) = &mut run.memory.view {
+            view.fill(address);
+        }
+    }
+    false
 }
 
 static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
@@ -329,8 +415,7 @@ unsafe fn recompiled(run: *mut Run, ctx: *mut Context, slice: i32) -> Stop {
                 (*ctx).budget = budget;
                 (*ctx).exit = abi::EXIT_NONE;
                 (*ctx).depth = 0;
-                (*ctx).stack_limit = abi::stack_limit();
-                code(ctx);
+                (*(*run).library).enter(code, ctx, fault);
                 let spent = budget - (*ctx).budget;
                 left -= spent;
                 if let Some(exit) = (*run).pending.take() {
@@ -412,7 +497,11 @@ fn differences(a: &Run, b: &Run, ctx: &Context) -> Vec<String> {
     if let Some(address) = a.memory.first_difference(&b.memory) {
         found.push(format!("memory at {address:08X}"));
     }
-    if a.memory.faults != b.memory.faults {
+    // each page faults once w/ a view, and compilers drop loads nothing uses
+    let astray: Vec<u32> = b.memory.faulted.difference(&a.memory.faulted).copied().collect();
+    if b.memory.view.is_some() && !astray.is_empty() {
+        found.push(format!("faults on pages {astray:X?}"));
+    } else if b.memory.view.is_none() && a.memory.faults != b.memory.faults {
         found.push(format!("{} faults against {}", a.memory.faults, b.memory.faults));
     }
     found
@@ -473,6 +562,10 @@ impl Report {
 
 /// the context run's recompiled side works on, regs left for store to fill in, run must stay put while the code runs
 fn context(run: &mut Run) -> Context {
+    // safe bc run has the lib as long as it lives
+    if unsafe { (*run.library).needs_view() } && run.memory.view.is_none() {
+        run.memory.show();
+    }
     Context {
         r: [0; 16],
         n: 0,
@@ -509,6 +602,8 @@ fn context(run: &mut Run) -> Context {
         held_floor: abi::NOTHING_HELD,
         done: 0,
         trail: [0; abi::TRAIL],
+        view: run.memory.view.as_ref().map_or(null_mut(), |view| view.base()),
+        writable: run.memory.writable.as_ptr(),
     }
 }
 

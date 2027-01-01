@@ -11,6 +11,9 @@ const FLAGS: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"];
 /// stuff that only matters for ELF and Mach O, windows compilers refuse or ignore it
 const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden"];
 
+/// the code reaches memory thru a view of the guest's instead of page tables, see recomp_abi::view
+const VIEW_FLAGS: &[&str] = &["-DRECOMP_VIEW"];
+
 /// gcc collects garbage way less often on a box w/ lots of RAM, then one generated file peaked at 7.8 GB instead of 4.8
 const GCC_FLAGS: &[&str] = &["--param", "ggc-min-expand=20", "--param", "ggc-min-heapsize=65536"];
 
@@ -236,7 +239,13 @@ pub fn check(given: Option<&Compiler>) -> Result<Compiler, String> {
     Err(format!("there is no C compiler ({name}), {suggestion}, or name it in CC"))
 }
 
+/// do libs built here reach memory thru a view, when this computer can and RECOMP_VIEW isn't 0
+pub fn views() -> bool {
+    std::env::var("RECOMP_VIEW").map_or(true, |value| value != "0") && recomp_abi::view::works()
+}
+
 /// compiles sources (names inside dir) and links them into library, telling progress after each one
+/// it's for this computer, its code may not run on another
 /// in the background compilers run below normal priority and leave a core
 pub fn compile(
     compiler: &Compiler,
@@ -246,16 +255,31 @@ pub fn compile(
     progress: Progress,
     background: bool,
 ) -> Result<(), String> {
-    shared(compiler, &objects(compiler, dir, sources, progress, background)?, library)
+    compile_as(compiler, dir, sources, library, views(), progress, background)
+}
+
+/// compile, w/ the code reaching memory thru a view or page tables
+pub(crate) fn compile_as(
+    compiler: &Compiler,
+    dir: &Path,
+    sources: &[String],
+    library: &Path,
+    view: bool,
+    progress: Progress,
+    background: bool,
+) -> Result<(), String> {
+    shared(compiler, &objects(compiler, dir, sources, view, progress, background)?, library)
 }
 
 /// compiles sources (names inside dir) each into an object next to it, stopping when progress says so
+/// view says how the code reaches memory, page tables (when false) work anywhere
 /// a compiler starts once spare memory holds what it'll likely take, and one always runs
 /// so a low memory box builds slower instead of going oom
 pub fn objects(
     compiler: &Compiler,
     dir: &Path,
     sources: &[String],
+    view: bool,
     progress: Progress,
     background: bool,
 ) -> Result<Vec<PathBuf>, String> {
@@ -302,6 +326,7 @@ pub fn objects(
                 }
                 let status = command
                     .args(FLAGS)
+                    .args(if view { VIEW_FLAGS } else { &[] })
                     .args(if gcc { GCC_FLAGS } else { &[] })
                     .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
                     .arg("-I")

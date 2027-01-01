@@ -68,7 +68,9 @@ pub fn programs(title: &Title, mods: Mods) -> Result<Vec<(String, Program)>, Err
     let crs = static_module(title, mods);
     let exports = crs.as_ref().map(|module| module.code_exports()).unwrap_or_default();
     let imported_from_executable = crs.as_ref().map(|module| imported(&files, crs.as_ref(), module)).unwrap_or_default();
-    let mut programs = vec![("executable".to_owned(), image.into_program(&exports, &imported_from_executable))];
+    let mut executable = image.into_program(&exports, &imported_from_executable);
+    executable.patched = crs.as_ref().map(|crs| crs.patched(files.iter().map(|(module, _)| module))).unwrap_or_default();
+    let mut programs = vec![("executable".to_owned(), executable)];
     programs.extend(files.iter().filter_map(|(module, bytes)| {
         Some((module.name.clone(), module.program(bytes, &imported(&files, crs.as_ref(), module))?))
     }));

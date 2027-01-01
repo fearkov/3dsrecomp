@@ -12,10 +12,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// puts the default SYNC_OUT, SYNC_IN, BUDGET_LEFT, page tables and fpscr back after a func, for whatever comes next in the file
-pub const RESET: &str = "#undef SYNC_OUT\n#undef SYNC_IN\n#undef BUDGET_LEFT\n#undef READ_PAGES\n#undef WRITE_PAGES\n#undef FPSCR\n\
+/// puts the default SYNC_OUT, SYNC_IN, BUDGET_LEFT, what loads and stores go thru and fpscr back after a func, for whatever comes next in the file
+pub const RESET: &str = "#undef SYNC_OUT\n#undef SYNC_IN\n#undef BUDGET_LEFT\n#undef LOADS\n#undef STORES\n#undef FPSCR\n\
 #define SYNC_OUT() do { } while (0)\n#define SYNC_IN() do { } while (0)\n#define BUDGET_LEFT ctx->budget\n\
-#define READ_PAGES(c) ((c)->read_pages)\n#define WRITE_PAGES(c) ((c)->write_pages)\n#define FPSCR(c) (*(c)->fpscr)\n";
+#define LOADS(c) LOADS_OF(c)\n#define STORES(c) STORES_OF(c)\n#define FPSCR(c) (*(c)->fpscr)\n";
 
 /// the conditions recomp.h spells w/ the context's flags, spelled w/ the locals, plus the flags each reads
 const CONDITIONS: &[(&str, &str, &str)] = &[
@@ -316,7 +316,7 @@ fn scan(line: &str, used: &mut Set, blocks: &mut Blocks) -> Line {
         }
         let guarded = blocks.guarded();
         match &rest[..word] {
-            b"CALL" | b"CALL_RETURNING" | b"INTERPRET" | b"SVC" | b"SVC_TICK" | b"SVC_WAIT" | b"SVC_RELEASE" => {
+            b"CALL" | b"CALL_RETURNING" | b"INTERPRET" | b"SVC" | b"SVC_TICK" | b"SVC_WAIT" | b"SVC_RELEASE" | b"VMSR" => {
                 events.push((Event::Sync, guarded))
             }
             b"RETURN" | b"RETURN_TO" | b"RETURN_TO_A" | b"RETURN_TO_T" | b"TAIL_CALL" => events.push((Event::Leave, guarded)),
@@ -468,11 +468,10 @@ pub fn keep(body: &str) -> String {
         writeln!(prologue, "    int32_t budget_ = ctx->budget;\n#undef BUDGET_LEFT\n#define BUDGET_LEFT budget_").unwrap();
         loads.push("budget_ = ctx->budget;".to_owned());
     }
-    // page tables only get read, and anything that could swap them out is something it syncs around
-    if body.contains("mem_") {
-        writeln!(prologue, "    uint8_t *const *read_pages_ = ctx->read_pages, *const *write_pages_ = ctx->write_pages;").unwrap();
-        writeln!(prologue, "#undef READ_PAGES\n#undef WRITE_PAGES\n#define READ_PAGES(c) read_pages_\n#define WRITE_PAGES(c) write_pages_").unwrap();
-        loads.push("read_pages_ = ctx->read_pages; write_pages_ = ctx->write_pages;".to_owned());
+    // what loads and stores go thru only gets read, and anything that could swap it out is something it syncs around
+    if ["mem_", "SPAN"].iter().any(|word| body.contains(word)) {
+        writeln!(prologue, "    MEMORY_IN_LOCALS();\n#undef LOADS\n#undef STORES\n#define LOADS(c) loads_\n#define STORES(c) stores_").unwrap();
+        loads.push("MEMORY_AGAIN();".to_owned());
     }
     writeln!(prologue, "#define SYNC_IN() do {{ {} }} while (0)", loads.join(" ")).unwrap();
 

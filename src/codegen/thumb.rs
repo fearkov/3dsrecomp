@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use super::hoist::{read, write};
+use super::hoist::{address, read, write};
 use super::{Scope, call, jump, words};
 
 macro_rules! emit {
@@ -43,7 +43,8 @@ pub fn lower(out: &mut String, scope: &Scope, a: u32, op: u32, second: u32) -> b
         0b010 if op & (1 << 12) != 0 => register_offset(out, op),
         0b010 if op & (1 << 11) != 0 => {
             let literal = ((a + 4) & !3) + (op & 0xFF) * 4;
-            emit!(out, "    ctx->r[{}] = mem_read32(ctx, {});", (op >> 8) & 7, scope.at(literal));
+            let value = scope.literal(literal, 4).unwrap_or_else(|| format!("mem_read32(ctx, {})", scope.at(literal)));
+            emit!(out, "    ctx->r[{}] = {value};", (op >> 8) & 7);
             true
         }
         0b010 if op & (1 << 10) != 0 => high_register(out, scope, a, op),
@@ -52,7 +53,7 @@ pub fn lower(out: &mut String, scope: &Scope, a: u32, op: u32, second: u32) -> b
         0b100 if op & (1 << 12) != 0 => {
             let rd = (op >> 8) & 7;
             let offset = (op & 0xFF) * 4;
-            let address = format!("ctx->r[13] + 0x{offset:X}u");
+            let address = address("ctx->r[13]", offset as i32);
             let load = op & (1 << 11) != 0;
             let covered = scope.access(a, 13, offset as i32, 4, !load);
             if load {
@@ -65,7 +66,7 @@ pub fn lower(out: &mut String, scope: &Scope, a: u32, op: u32, second: u32) -> b
         0b100 => {
             let (rd, rb) = (op & 7, (op >> 3) & 7);
             let offset = ((op >> 6) & 0x1F) * 2;
-            let address = format!("ctx->r[{rb}] + 0x{offset:X}u");
+            let address = address(&format!("ctx->r[{rb}]"), offset as i32);
             let load = op & (1 << 11) != 0;
             let covered = scope.access(a, rb, offset as i32, 2, !load);
             if load {
@@ -257,7 +258,7 @@ fn immediate_offset(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let byte = op & (1 << 12) != 0;
     let size = if byte { 1 } else { 4 };
     let offset = ((op >> 6) & 0x1F) * size;
-    let address = format!("ctx->r[{rb}] + 0x{offset:X}u");
+    let address = address(&format!("ctx->r[{rb}]"), offset as i32);
     let load = op & (1 << 11) != 0;
     let covered = scope.access(a, rb, offset as i32, size, !load);
     if load {

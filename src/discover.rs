@@ -112,6 +112,20 @@ pub struct Program {
     /// words in the code holding addrs, when relocs say exactly which
     /// w/o them any literal landing in code counts as a pointer
     pub slots: Option<BTreeSet<u32>>,
+    /// words of the code whatever loads the title writes into (relocs and imports of any kind), no telling what they hold
+    pub patched: BTreeSet<u32>,
+}
+
+impl Program {
+    /// what the code holds at address, when it's size bytes nothing writes to once the title runs
+    pub fn constant(&self, address: u32, size: u32) -> Option<u32> {
+        let at = address.checked_sub(self.text.base)? as usize;
+        let bytes = self.text.bytes.get(at..at + size as usize)?;
+        if self.patched.range(address.saturating_sub(3)..address + size).next().is_some() {
+            return None;
+        }
+        Some(bytes.iter().rev().fold(0, |value, &byte| value << 8 | byte as u32))
+    }
 }
 
 /// past this many instructions a func grew by chasing tail calls, not its own code
@@ -676,6 +690,7 @@ mod tests {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
             slots: None,
+            patched: BTreeSet::new(),
         }
     }
 
